@@ -212,17 +212,23 @@ def run_protocol1(system, true_weights, times, readout_site, add_noise=True):
     lam = 1e-3 * np.linalg.norm(Y, 2)**2
     Y_aug = np.vstack([Y, np.sqrt(lam) * np.eye(N)])
     y_aug = np.concatenate([y_measured, np.zeros(N)])
-    
-    result = lsq_linear(Y_aug, y_aug, bounds=(0, 1))
-    rec_w = result.x
-    if rec_w.sum() > 0:
-        rec_w = rec_w / rec_w.sum()
-    
-    svals = np.linalg.svd(Y, compute_uv=False)
-    cond_num = svals[0] / svals[-1] if svals[-1] > 0 else np.inf
-    fidelity = np.dot(np.sqrt(true_weights), np.sqrt(rec_w))**2
-    
-    return {'recovered_weights': rec_w, 'fidelity': fidelity, 
+
+    try:
+        result = lsq_linear(Y_aug, y_aug, bounds=(0, 1))
+        rec_w = result.x
+        if rec_w.sum() > 0:
+            rec_w = rec_w / rec_w.sum()
+
+        svals = np.linalg.svd(Y, compute_uv=False)
+        cond_num = svals[0] / svals[-1] if svals[-1] > 0 else np.inf
+        fidelity = np.dot(np.sqrt(true_weights), np.sqrt(rec_w))**2
+    except (np.linalg.LinAlgError, ValueError):
+        rec_w = np.zeros(N)
+        svals = np.linalg.svd(Y, compute_uv=False)
+        cond_num = svals[0] / svals[-1] if svals[-1] > 0 else np.inf
+        fidelity = 0.0
+
+    return {'recovered_weights': rec_w, 'fidelity': fidelity,
             'condition_number': cond_num, 'n_measurements': len(times)}
 
 
@@ -295,14 +301,17 @@ def run_protocol2_multisite(system, true_weights, times, probe_sites, add_noise=
     lam = 1e-4 * np.linalg.norm(M, 2)**2
     M_aug = np.vstack([M, np.sqrt(lam) * np.eye(N)])
     y_aug = np.concatenate([y_measured, np.zeros(N)])
-    
-    result = lsq_linear(M_aug, y_aug, bounds=(0, 1))
-    rec_w = result.x
-    if rec_w.sum() > 0:
-        rec_w = rec_w / rec_w.sum()
-    
-    fidelity = np.dot(np.sqrt(true_weights), np.sqrt(rec_w))**2
-    
+
+    try:
+        result = lsq_linear(M_aug, y_aug, bounds=(0, 1))
+        rec_w = result.x
+        if rec_w.sum() > 0:
+            rec_w = rec_w / rec_w.sum()
+        fidelity = np.dot(np.sqrt(true_weights), np.sqrt(rec_w))**2
+    except (np.linalg.LinAlgError, ValueError):
+        rec_w = np.zeros(N)
+        fidelity = 0.0
+
     return {'recovered_weights': rec_w, 'fidelity': fidelity,
             'condition_number': cond_num, 'n_measurements': n_measurements}
 
@@ -312,45 +321,55 @@ def run_protocol2_multisite(system, true_weights, times, probe_sites, add_noise=
 # =============================================================================
 
 def run_all_protocols(add_noise=True):
+    # Set random seed for reproducible noise simulation
+    np.random.seed(RANDOM_SEED)
+
     times = np.linspace(0, TIME_MAX, N_POINTS)
     K_profiles = generate_K_profiles(N_PAIRS)
     results = {}
     
     for name, K in K_profiles.items():
         system = LadderSystem(J_PARAMS, K)
-        
+
         # Run protocols
         p1 = run_protocol1(system, TRUE_WEIGHTS, times, N_PAIRS-1, add_noise=False)
+        p1_noisy = run_protocol1(system, TRUE_WEIGHTS, times, N_PAIRS-1, add_noise=True)
         p2_orig = run_protocol2_original(system, TRUE_WEIGHTS, times, N_PAIRS-1, add_noise=True)
-        p2_multi = run_protocol2_multisite(system, TRUE_WEIGHTS, times, 
+        p2_multi = run_protocol2_multisite(system, TRUE_WEIGHTS, times,
                                            [0, N_PAIRS//2, N_PAIRS-1], add_noise=True)
-        
+
         # === Compute alignment and classify outcomes ===
-        
-        # Protocol I: lam_factor = 1e-3
+
+        # Protocol I (no noise): lam_factor = 1e-3
         align_p1 = get_effective_alignment_for_protocol(system, TRUE_WEIGHTS, times, N_PAIRS-1, lam_factor=1e-3)
         p1['A_eff'] = align_p1['A_eff']
         p1['A_raw'] = align_p1['A_raw']
         p1['outcome'], p1['d_true'], p1['d_unif'] = classify_outcome(
             p1['recovered_weights'], TRUE_WEIGHTS, p1['condition_number'], p1['A_eff'], p1['fidelity'])
-        
+
+        # Protocol I (with noise): lam_factor = 1e-3
+        p1_noisy['A_eff'] = align_p1['A_eff']
+        p1_noisy['A_raw'] = align_p1['A_raw']
+        p1_noisy['outcome'], p1_noisy['d_true'], p1_noisy['d_unif'] = classify_outcome(
+            p1_noisy['recovered_weights'], TRUE_WEIGHTS, p1_noisy['condition_number'], p1_noisy['A_eff'], p1_noisy['fidelity'])
+
         # Protocol II-A: no regularisation (lam_factor ~ 0)
         align_p2 = get_effective_alignment_for_protocol(system, TRUE_WEIGHTS, times, N_PAIRS-1, lam_factor=1e-10)
         p2_orig['A_eff'] = align_p2['A_eff']
         p2_orig['A_raw'] = align_p2['A_raw']
         p2_orig['outcome'], p2_orig['d_true'], p2_orig['d_unif'] = classify_outcome(
             p2_orig['recovered_weights'], TRUE_WEIGHTS, p2_orig['condition_number'], p2_orig['A_eff'], p2_orig['fidelity'])
-        
+
         # Protocol II-B: multi-site, lam_factor = 1e-4
         sites = [0, N_PAIRS//2, N_PAIRS-1]
-        aligns_multi = [get_effective_alignment_for_protocol(system, TRUE_WEIGHTS, times, s, lam_factor=1e-4) 
+        aligns_multi = [get_effective_alignment_for_protocol(system, TRUE_WEIGHTS, times, s, lam_factor=1e-4)
                         for s in sites]
         p2_multi['A_eff'] = np.mean([a['A_eff'] for a in aligns_multi])
         p2_multi['A_raw'] = np.mean([a['A_raw'] for a in aligns_multi])
         p2_multi['outcome'], p2_multi['d_true'], p2_multi['d_unif'] = classify_outcome(
             p2_multi['recovered_weights'], TRUE_WEIGHTS, p2_multi['condition_number'], p2_multi['A_eff'], p2_multi['fidelity'])
-        
-        results[name] = {'K': K, 'P1': p1, 'P2_orig': p2_orig, 'P2_multi': p2_multi}
+
+        results[name] = {'K': K, 'P1': p1, 'P1_noisy': p1_noisy, 'P2_orig': p2_orig, 'P2_multi': p2_multi}
     
     return results
 
@@ -360,21 +379,23 @@ def run_all_protocols(add_noise=True):
 # =============================================================================
 
 def print_comparison_table(results):
-    print("\n" + "=" * 95)
+    print("\n" + "=" * 117)
     print("PROTOCOL COMPARISON")
-    print("=" * 95)
-    print(f"{'K-Profile':<20} │ {'P1 (Dense)':^22} │ {'P2 (Sparse)':^22} │ {'P2 (Multi-Site)':^22}")
-    print(f"{'':20} │ {'F':>10} {'κ':>11} │ {'F':>10} {'κ':>11} │ {'F':>10} {'κ':>11}")
-    print("─" * 95)
-    
+    print("=" * 117)
+    print(f"{'K-Profile':<20} │ {'P1 (No Noise)':^22} │ {'P1 (Noisy)':^22} │ {'P2 (Sparse)':^22} │ {'P2 (Multi-Site)':^22}")
+    print(f"{'':20} │ {'F':>10} {'κ':>11} │ {'F':>10} {'κ':>11} │ {'F':>10} {'κ':>11} │ {'F':>10} {'κ':>11}")
+    print("─" * 117)
+
     for name, res in results.items():
         print(f"{name:<20} │ {res['P1']['fidelity']:>10.4f} {res['P1']['condition_number']:>11.1e} │ "
+              f"{res['P1_noisy']['fidelity']:>10.4f} {res['P1_noisy']['condition_number']:>11.1e} │ "
               f"{res['P2_orig']['fidelity']:>10.4f} {res['P2_orig']['condition_number']:>11.1e} │ "
               f"{res['P2_multi']['fidelity']:>10.4f} {res['P2_multi']['condition_number']:>11.1e}")
-    
-    print("─" * 95)
-    print(f"{'Measurements:':<20} │ {'2000':^22} │ {'10':^22} │ {'30':^22}")
-    print("=" * 95)
+
+    print("─" * 117)
+    print(f"{'Measurements:':<20} │ {'2000':^22} │ {'2000':^22} │ {'10':^22} │ {'30':^22}")
+    print(f"{'Noise:':<20} │ {'No':^22} │ {'Yes':^22} │ {'Yes':^22} │ {'Yes':^22}")
+    print("=" * 117)
 
 
 def print_workflow_summary(results):
@@ -384,21 +405,21 @@ def print_workflow_summary(results):
     print("=" * 115)
     print(f"{'K-Profile':<20} │ {'Protocol':<12} │ {'Outcome':<16} │ {'κ':>10} │ {'A_eff':>7} │ {'d_true':>7} │ {'d_unif':>7} │ {'F':>7}")
     print("─" * 115)
-    
+
     for name, res in results.items():
-        for proto_name, proto_key in [('P1 Dense', 'P1'), ('P2 Sparse', 'P2_orig'), ('P2 Multi', 'P2_multi')]:
+        for proto_name, proto_key in [('P1 No-Noise', 'P1'), ('P1 Noisy', 'P1_noisy'), ('P2 Sparse', 'P2_orig'), ('P2 Multi', 'P2_multi')]:
             p = res[proto_key]
             print(f"{name:<20} │ {proto_name:<12} │ {p['outcome'].value:<16} │ "
                   f"{p['condition_number']:>10.1e} │ {p['A_eff']:>7.3f} │ "
                   f"{p['d_true']:>7.4f} │ {p['d_unif']:>7.4f} │ {p['fidelity']:>7.4f}")
         print("─" * 115)
-    
+
     # Summary counts
     all_outcomes = []
     for res in results.values():
-        for key in ['P1', 'P2_orig', 'P2_multi']:
+        for key in ['P1', 'P1_noisy', 'P2_orig', 'P2_multi']:
             all_outcomes.append(res[key]['outcome'])
-    
+
     print("\nOUTCOME SUMMARY:")
     for outcome in RecoveryOutcome:
         count = all_outcomes.count(outcome)
@@ -411,33 +432,37 @@ def print_workflow_summary(results):
 def print_weight_comparison(results):
     """Print true vs recovered weights (1-based block indices)."""
     labels = [str(i) for i in range(1, N_PAIRS + 1)]
-    
+
     for name, res in results.items():
-        print("\n" + "=" * 85)
+        print("\n" + "=" * 107)
         print(f"K-PROFILE: {name}")
-        print("=" * 85)
-        print(f"{'Block':<6} {'True':>10} │ {'P1':>10} {'Err':>8} │ {'P2-Sparse':>10} {'Err':>8} │ {'P2-Multi':>10} {'Err':>8}")
-        print("-" * 85)
-        
+        print("=" * 107)
+        print(f"{'Block':<6} {'True':>10} │ {'P1':>10} {'Err':>8} │ {'P1-N':>10} {'Err':>8} │ {'P2-Sp':>10} {'Err':>8} │ {'P2-Mu':>10} {'Err':>8}")
+        print("-" * 107)
+
         w_true = TRUE_WEIGHTS
         w_p1 = res['P1']['recovered_weights']
+        w_p1n = res['P1_noisy']['recovered_weights']
         w_p2 = res['P2_orig']['recovered_weights']
         w_p2m = res['P2_multi']['recovered_weights']
-        
+
         for i in range(N_PAIRS):
             print(f"{labels[i]:<6} {w_true[i]:>10.4f} │ "
                   f"{w_p1[i]:>10.4f} {w_p1[i]-w_true[i]:>+8.4f} │ "
+                  f"{w_p1n[i]:>10.4f} {w_p1n[i]-w_true[i]:>+8.4f} │ "
                   f"{w_p2[i]:>10.4f} {w_p2[i]-w_true[i]:>+8.4f} │ "
                   f"{w_p2m[i]:>10.4f} {w_p2m[i]-w_true[i]:>+8.4f}")
-        
-        print("-" * 85)
+
+        print("-" * 107)
         print(f"{'F':<6} {'':<10} │ {res['P1']['fidelity']:>10.4f} {'':<8} │ "
+              f"{res['P1_noisy']['fidelity']:>10.4f} {'':<8} │ "
               f"{res['P2_orig']['fidelity']:>10.4f} {'':<8} │ "
               f"{res['P2_multi']['fidelity']:>10.4f}")
         print(f"{'Out':<6} {'':<10} │ {res['P1']['outcome'].value:>18} │ "
+              f"{res['P1_noisy']['outcome'].value:>18} │ "
               f"{res['P2_orig']['outcome'].value:>18} │ "
               f"{res['P2_multi']['outcome'].value:>18}")
-        print("=" * 85)
+        print("=" * 107)
 
 
 # =============================================================================
@@ -455,7 +480,7 @@ def create_paper_figure(results, save_path='protocol_comparison_paper.png'):
         'Valley (symmetric)': 'Valley', 'Random': 'Random'
     }
     
-    colors = {'P1': '#2E86AB', 'P2_orig': '#E94F37', 'P2_multi': '#2ECC71'}
+    colors = {'P1': '#2E86AB', 'P1_noisy': '#5DADE2', 'P2_orig': '#E94F37', 'P2_multi': '#2ECC71'}
     
     fig = plt.figure(figsize=(16, 12))
     gs = fig.add_gridspec(3, 6, height_ratios=[0.8, 1, 1.2], hspace=0.35, wspace=0.3)
@@ -480,17 +505,20 @@ def create_paper_figure(results, save_path='protocol_comparison_paper.png'):
     
     ax_fid = fig.add_subplot(gs[1, :3])
     x = np.arange(n_profiles)
-    width = 0.25
-    
+    width = 0.2
+
     fid_p1 = [results[n]['P1']['fidelity'] for n in names]
+    fid_p1_noisy = [results[n]['P1_noisy']['fidelity'] for n in names]
     fid_p2_orig = [results[n]['P2_orig']['fidelity'] for n in names]
     fid_p2_multi = [results[n]['P2_multi']['fidelity'] for n in names]
-    
-    ax_fid.bar(x - width, fid_p1, width, label='P1: Dense (2000)', 
+
+    ax_fid.bar(x - 1.5*width, fid_p1, width, label='P1: No Noise (2000)',
                color=colors['P1'], edgecolor='black', lw=0.5)
-    ax_fid.bar(x, fid_p2_orig, width, label='P2: Sparse (10)', 
+    ax_fid.bar(x - 0.5*width, fid_p1_noisy, width, label='P1: Noisy (2000)',
+               color=colors['P1_noisy'], edgecolor='black', lw=0.5)
+    ax_fid.bar(x + 0.5*width, fid_p2_orig, width, label='P2: Sparse (10)',
                color=colors['P2_orig'], edgecolor='black', lw=0.5)
-    ax_fid.bar(x + width, fid_p2_multi, width, label='P2: Multi-site (30)', 
+    ax_fid.bar(x + 1.5*width, fid_p2_multi, width, label='P2: Multi-site (30)',
                color=colors['P2_multi'], edgecolor='black', lw=0.5)
     
     ax_fid.axhline(0.99, color='red', ls='--', lw=1.5, alpha=0.7)
@@ -510,12 +538,14 @@ def create_paper_figure(results, save_path='protocol_comparison_paper.png'):
     
     ax_cond = fig.add_subplot(gs[1, 3:])
     kappa_p1 = [np.log10(results[n]['P1']['condition_number']) for n in names]
+    kappa_p1_noisy = [np.log10(results[n]['P1_noisy']['condition_number']) for n in names]
     kappa_p2_orig = [np.log10(results[n]['P2_orig']['condition_number']) for n in names]
     kappa_p2_multi = [np.log10(results[n]['P2_multi']['condition_number']) for n in names]
-    
-    ax_cond.bar(x - width, kappa_p1, width, label='P1: Dense', color=colors['P1'], edgecolor='black', lw=0.5)
-    ax_cond.bar(x, kappa_p2_orig, width, label='P2: Sparse', color=colors['P2_orig'], edgecolor='black', lw=0.5)
-    ax_cond.bar(x + width, kappa_p2_multi, width, label='P2: Multi-site', color=colors['P2_multi'], edgecolor='black', lw=0.5)
+
+    ax_cond.bar(x - 1.5*width, kappa_p1, width, label='P1: No Noise', color=colors['P1'], edgecolor='black', lw=0.5)
+    ax_cond.bar(x - 0.5*width, kappa_p1_noisy, width, label='P1: Noisy', color=colors['P1_noisy'], edgecolor='black', lw=0.5)
+    ax_cond.bar(x + 0.5*width, kappa_p2_orig, width, label='P2: Sparse', color=colors['P2_orig'], edgecolor='black', lw=0.5)
+    ax_cond.bar(x + 1.5*width, kappa_p2_multi, width, label='P2: Multi-site', color=colors['P2_multi'], edgecolor='black', lw=0.5)
     
     ax_cond.axhline(12, color='red', ls='--', lw=1.5, alpha=0.7)
     ax_cond.text(5.6, 12.3, 'Ill-conditioned', fontsize=9, color='red', va='bottom')
@@ -531,18 +561,20 @@ def create_paper_figure(results, save_path='protocol_comparison_paper.png'):
     ax_weights = fig.add_subplot(gs[2, :3])
     example_profile = 'Gradient (asc)'
     res = results[example_profile]
-    
+
     x_w = np.arange(N)
-    width_w = 0.2
+    width_w = 0.16
     block_labels = [str(i) for i in range(1, N + 1)]
-    
-    ax_weights.bar(x_w - 1.5*width_w, TRUE_WEIGHTS, width_w, label='True', 
+
+    ax_weights.bar(x_w - 2*width_w, TRUE_WEIGHTS, width_w, label='True',
                    color='gray', edgecolor='black', lw=0.5, alpha=0.7)
-    ax_weights.bar(x_w - 0.5*width_w, res['P1']['recovered_weights'], width_w, 
-                   label=f"P1 (F={res['P1']['fidelity']:.3f})", color=colors['P1'], edgecolor='black', lw=0.5)
-    ax_weights.bar(x_w + 0.5*width_w, res['P2_orig']['recovered_weights'], width_w, 
+    ax_weights.bar(x_w - width_w, res['P1']['recovered_weights'], width_w,
+                   label=f"P1 No-Noise (F={res['P1']['fidelity']:.3f})", color=colors['P1'], edgecolor='black', lw=0.5)
+    ax_weights.bar(x_w, res['P1_noisy']['recovered_weights'], width_w,
+                   label=f"P1 Noisy (F={res['P1_noisy']['fidelity']:.3f})", color=colors['P1_noisy'], edgecolor='black', lw=0.5)
+    ax_weights.bar(x_w + width_w, res['P2_orig']['recovered_weights'], width_w,
                    label=f"P2 Sparse (F={res['P2_orig']['fidelity']:.3f})", color=colors['P2_orig'], edgecolor='black', lw=0.5)
-    ax_weights.bar(x_w + 1.5*width_w, res['P2_multi']['recovered_weights'], width_w, 
+    ax_weights.bar(x_w + 2*width_w, res['P2_multi']['recovered_weights'], width_w,
                    label=f"P2 Multi (F={res['P2_multi']['fidelity']:.3f})", color=colors['P2_multi'], edgecolor='black', lw=0.5)
     
     ax_weights.set_xlabel('Block index $m$', fontsize=11)
@@ -557,15 +589,18 @@ def create_paper_figure(results, save_path='protocol_comparison_paper.png'):
     
     ax_eff = fig.add_subplot(gs[2, 3:])
     avg_fid_p1 = np.mean(fid_p1)
+    avg_fid_p1_noisy = np.mean(fid_p1_noisy)
     avg_fid_p2_orig = np.mean(fid_p2_orig)
     avg_fid_p2_multi = np.mean(fid_p2_multi)
-    
+
     for i, name in enumerate(names):
         ax_eff.scatter(2000, fid_p1[i], color=colors['P1'], s=60, alpha=0.6, marker='o', edgecolors='black', lw=0.5)
+        ax_eff.scatter(2000, fid_p1_noisy[i], color=colors['P1_noisy'], s=60, alpha=0.6, marker='d', edgecolors='black', lw=0.5)
         ax_eff.scatter(10, fid_p2_orig[i], color=colors['P2_orig'], s=60, alpha=0.6, marker='s', edgecolors='black', lw=0.5)
         ax_eff.scatter(30, fid_p2_multi[i], color=colors['P2_multi'], s=60, alpha=0.6, marker='^', edgecolors='black', lw=0.5)
-    
-    ax_eff.scatter(2000, avg_fid_p1, color=colors['P1'], s=200, marker='o', edgecolors='black', lw=2, zorder=10, label='P1: Dense')
+
+    ax_eff.scatter(2000, avg_fid_p1, color=colors['P1'], s=200, marker='o', edgecolors='black', lw=2, zorder=10, label='P1: No Noise')
+    ax_eff.scatter(2000, avg_fid_p1_noisy, color=colors['P1_noisy'], s=200, marker='d', edgecolors='black', lw=2, zorder=10, label='P1: Noisy')
     ax_eff.scatter(10, avg_fid_p2_orig, color=colors['P2_orig'], s=200, marker='s', edgecolors='black', lw=2, zorder=10, label='P2: Sparse')
     ax_eff.scatter(30, avg_fid_p2_multi, color=colors['P2_multi'], s=200, marker='^', edgecolors='black', lw=2, zorder=10, label='P2: Multi-site')
     
@@ -609,8 +644,8 @@ def create_workflow_figure(results, save_path='fig_workflow_outcomes.png'):
         RecoveryOutcome.ARTIFACT: '#F39C12'
     }
     
-    fig, axes = plt.subplots(1, 3, figsize=(15, 6))
-    protocols = [('P1', 'Protocol I: Dense'), ('P2_orig', 'Protocol II-A: Sparse'), ('P2_multi', 'Protocol II-B: Multi-site')]
+    fig, axes = plt.subplots(1, 4, figsize=(20, 6))
+    protocols = [('P1', 'Protocol I: No Noise'), ('P1_noisy', 'Protocol I: Noisy'), ('P2_orig', 'Protocol II-A: Sparse'), ('P2_multi', 'Protocol II-B: Multi-site')]
     
     for ax, (proto_key, proto_title) in zip(axes, protocols):
         x = np.arange(len(names))
@@ -643,69 +678,6 @@ def create_workflow_figure(results, save_path='fig_workflow_outcomes.png'):
     fig.suptitle('Workflow Outcome Classification by Protocol', fontsize=14, fontweight='bold')
     plt.tight_layout(rect=[0, 0.08, 1, 0.95])
     plt.savefig(save_path, dpi=300, bbox_inches='tight', facecolor='white')
-    plt.show()
-    print(f"\nFigure saved to {save_path}")
-
-
-def create_regime_map_with_outcomes(results, save_path='fig_regime_map_outcomes.png'):
-    """
-    Regime map coloured by workflow OUTCOME rather than alignment.
-    """
-    names = list(results.keys())
-    
-    outcome_colors = {
-        RecoveryOutcome.EASY_INVERSION: '#3498DB',
-        RecoveryOutcome.SUCCESS: '#2ECC71',
-        RecoveryOutcome.FAILURE: '#E74C3C',
-        RecoveryOutcome.ARTIFACT: '#F39C12'
-    }
-    
-    markers = {'P1': 'o', 'P2_orig': 's', 'P2_multi': '^'}
-    sizes = {'P1': 180, 'P2_orig': 150, 'P2_multi': 200}
-    labels_proto = {
-        'P1': 'P-I: Dense (2000)', 
-        'P2_orig': 'P-II-A: Sparse (10)', 
-        'P2_multi': 'P-II-B: Multi-site (30)'
-    }
-    
-    fig, ax = plt.subplots(figsize=(12, 8))
-    
-    ax.axhline(0.99, color='red', ls='--', lw=2, alpha=0.5, zorder=1)
-    ax.axhline(0.95, color='orange', ls=':', lw=1.5, alpha=0.4, zorder=1)
-    
-    for protocol in ['P1', 'P2_orig', 'P2_multi']:
-        for name in names:
-            res = results[name][protocol]
-            kappa = res['condition_number']
-            fid = res['fidelity']
-            outcome = res['outcome']
-            
-            ax.scatter(kappa, fid, marker=markers[protocol], 
-                       c=outcome_colors[outcome], s=sizes[protocol],
-                       edgecolors='black', lw=1.2, zorder=3)
-    
-    proto_handles = [plt.scatter([], [], marker=markers[p], c='gray', s=sizes[p],
-                                  edgecolors='black', lw=1.2, label=labels_proto[p])
-                     for p in ['P1', 'P2_orig', 'P2_multi']]
-    
-    outcome_handles = [plt.Rectangle((0,0), 1, 1, facecolor=c, edgecolor='black', label=o.value)
-                       for o, c in outcome_colors.items()]
-    
-    legend1 = ax.legend(handles=proto_handles, loc='lower left', fontsize=10, title='Protocol')
-    ax.add_artist(legend1)
-    ax.legend(handles=outcome_handles, loc='upper right', fontsize=10, title='Outcome')
-    
-    ax.set_xscale('log')
-    ax.set_xlabel(r'Condition Number $\kappa$ (log scale)', fontsize=13)
-    ax.set_ylabel(r'Recovery Fidelity $F$', fontsize=13)
-    ax.set_title('Regime Map: Coloured by Workflow Outcome', fontsize=14, fontweight='bold')
-    ax.set_xlim(1, 1e28)
-    ax.set_ylim(0, 1.1)
-    ax.grid(True, which='both', alpha=0.15)
-    
-    plt.tight_layout()
-    plt.savefig(save_path, dpi=300, bbox_inches='tight', facecolor='white')
-    plt.savefig(save_path.replace('.png', '.pdf'), bbox_inches='tight', facecolor='white')
     plt.show()
     print(f"\nFigure saved to {save_path}")
 
@@ -873,8 +845,8 @@ def create_regime_map_with_outcomes(results, save_path='fig_regime_map_outcomes.
         RecoveryOutcome.ARTIFACT: '#F39C12'
     }
     
-    markers = {'P1': 'o', 'P2_orig': 's', 'P2_multi': '^'}
-    sizes = {'P1': 220, 'P2_orig': 180, 'P2_multi': 280}
+    markers = {'P1': 'o', 'P1_noisy': 'd', 'P2_orig': 's', 'P2_multi': '^'}
+    sizes = {'P1': 220, 'P1_noisy': 200, 'P2_orig': 180, 'P2_multi': 280}
     
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
     
@@ -887,14 +859,14 @@ def create_regime_map_with_outcomes(results, save_path='fig_regime_map_outcomes.
     
     # Collect actual kappa range
     all_kappas = []
-    for protocol in ['P1', 'P2_orig', 'P2_multi']:
+    for protocol in ['P1', 'P1_noisy', 'P2_orig', 'P2_multi']:
         for name in names:
             res = results[name][protocol]
             kappa = res['condition_number']
             fid = res['fidelity']
             outcome = res['outcome']
             all_kappas.append(kappa)
-            
+
             ax.scatter(kappa, fid, marker=markers[protocol],
                        c=outcome_colors[outcome], s=sizes[protocol],
                        edgecolors='black', lw=1.5, zorder=3)
@@ -926,13 +898,13 @@ def create_regime_map_with_outcomes(results, save_path='fig_regime_map_outcomes.
     ax.axhline(0.95, color='orange', ls=':', lw=1.5, alpha=0.4)
     ax.axvline(0.55, color='gray', ls='--', lw=1.5, alpha=0.4)  # A_eff threshold
     
-    for protocol in ['P1', 'P2_orig', 'P2_multi']:
+    for protocol in ['P1', 'P1_noisy', 'P2_orig', 'P2_multi']:
         for name in names:
             res = results[name][protocol]
             A_eff = res['A_eff']
             fid = res['fidelity']
             outcome = res['outcome']
-            
+
             ax.scatter(A_eff, fid, marker=markers[protocol],
                        c=outcome_colors[outcome], s=sizes[protocol],
                        edgecolors='black', lw=1.5, zorder=3)
@@ -949,7 +921,9 @@ def create_regime_map_with_outcomes(results, save_path='fig_regime_map_outcomes.
     # =========================================================================
     proto_handles = [
         plt.scatter([], [], marker=markers['P1'], c='gray', s=sizes['P1'],
-                    edgecolors='black', lw=1.5, label='P-I: Dense (2000)'),
+                    edgecolors='black', lw=1.5, label='P-I: No Noise (2000)'),
+        plt.scatter([], [], marker=markers['P1_noisy'], c='gray', s=sizes['P1_noisy'],
+                    edgecolors='black', lw=1.5, label='P-I: Noisy (2000)'),
         plt.scatter([], [], marker=markers['P2_orig'], c='gray', s=sizes['P2_orig'],
                     edgecolors='black', lw=1.5, label='P-II-A: Sparse (10)'),
         plt.scatter([], [], marker=markers['P2_multi'], c='gray', s=sizes['P2_multi'],
@@ -968,7 +942,7 @@ def create_regime_map_with_outcomes(results, save_path='fig_regime_map_outcomes.
     ]
     
     fig.legend(handles=proto_handles + outcome_handles, loc='lower center',
-               ncol=7, fontsize=10, bbox_to_anchor=(0.5, -0.02),
+               ncol=8, fontsize=9, bbox_to_anchor=(0.5, -0.02),
                framealpha=0.95, edgecolor='gray')
     
     plt.tight_layout(rect=[0, 0.08, 1, 1])
@@ -983,19 +957,18 @@ def create_regime_map_with_outcomes(results, save_path='fig_regime_map_outcomes.
 # =============================================================================
 
 if __name__ == "__main__":
-    print("Running protocols (P1: no noise, P2s: with shot noise)...")
+    print("Running protocols (P1: with/without noise, P2s: with shot noise)...")
     results = run_all_protocols()
-    
+
     print_comparison_table(results)
     print_workflow_summary(results)
     print_weight_comparison(results)
-    
+
     print("\nGenerating figures...")
     create_paper_figure(results)
     create_workflow_figure(results)
     create_regime_map_with_outcomes(results)
     create_puzzle_figure(results)
     create_readable_picard_plot()
-    create_regime_map_with_outcomes(results)
-    
+
     print("\n✓ All figures generated successfully!")
